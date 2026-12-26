@@ -19,7 +19,7 @@ use tauri_plugin_dialog::{
 
 const CREATE_CATALOG: &str = "建立新的 catalog";
 const OPEN_CATALOG: &str = "開啟既有 catalog";
-const START_TIMEOUT: Duration = Duration::from_secs(30);
+const START_TIMEOUT: Duration = Duration::from_secs(90);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 const FAILURE_DETAIL_TIMEOUT: Duration = Duration::from_secs(5);
 const MAIN_WINDOW: &str = "main";

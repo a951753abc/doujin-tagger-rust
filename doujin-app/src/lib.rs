@@ -156,6 +156,48 @@ pub struct ThumbnailCachePreflight {
     pub ready: usize,
 }
 
+/// 一筆 thumbnail request 從 catalog 與設定取得的輸入；建立時不讀取來源檔。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThumbnailRequestInput {
+    pub collection_id: i64,
+    pub source_path: PathBuf,
+    pub selected_entry: Option<String>,
+    pub settings_fingerprint: String,
+    pub cache_path: PathBuf,
+}
+
+impl ThumbnailRequestInput {
+    /// 讀取來源檔資訊計算 fingerprint。cache 檔是否存在留到寫回時才檢查。
+    ///
+    /// 不需要 [`ApplicationService`]，呼叫端可在共用鎖之外執行（來源檔的 stat 與列目錄
+    /// 可能因外接硬碟喚醒而耗時數秒）。
+    pub fn observe(self) -> ApplicationResult<ThumbnailRequestObservation> {
+        let source_fingerprint =
+            cover_source_fingerprint(&self.source_path, self.selected_entry.as_deref())?;
+        Ok(ThumbnailRequestObservation {
+            input: self,
+            source_fingerprint,
+        })
+    }
+}
+
+/// [`ThumbnailRequestInput::observe`] 的結果，交給
+/// [`ApplicationService::apply_thumbnail_request`] 寫回。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThumbnailRequestObservation {
+    input: ThumbnailRequestInput,
+    source_fingerprint: String,
+}
+
+/// [`ApplicationService::apply_thumbnail_request`] 的結果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ThumbnailApplyOutcome {
+    /// 已寫回 thumbnail state。
+    Applied(ThumbnailRequestOutcome),
+    /// observe 之後該筆的 catalog 或設定輸入已改變，未寫回；附上目前的輸入供重新 observe。
+    InputChanged(ThumbnailRequestInput),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApplicationScanStatus {
@@ -1555,23 +1597,61 @@ impl<R: RecycleBin> ApplicationService<R> {
         collection_id: i64,
         priority: i64,
     ) -> ApplicationResult<ThumbnailRequestOutcome> {
+        // 輸入與寫回在同一個 &mut self 內，輸入不會在中間改變，不需比對。
+        let observation = self.thumbnail_request_input(collection_id)?.observe()?;
+        self.write_thumbnail_request(&observation, priority)
+    }
+
+    /// 取得一筆 thumbnail request 的 catalog 與設定輸入；不讀取來源檔。
+    pub fn thumbnail_request_input(
+        &self,
+        collection_id: i64,
+    ) -> ApplicationResult<ThumbnailRequestInput> {
         self.repository.collection(collection_id)?;
         let config = self.thumbnail_config()?;
         let source_path = self.repository.active_collection_file_path(collection_id)?;
         let selection = self.repository.cover_selection(collection_id)?;
-        let source_fingerprint = cover_source_fingerprint(
-            &source_path,
-            selection
-                .as_ref()
-                .map(|selection| selection.entry_path.as_str()),
-        )?;
-        let cache_path = config.cache_path(collection_id);
-        Ok(self.repository.request_thumbnail_with_priority(
+        Ok(ThumbnailRequestInput {
             collection_id,
-            &source_fingerprint,
-            &config.settings_fingerprint(),
-            &cache_path,
-            cache_path.is_file(),
+            source_path,
+            selected_entry: selection.map(|selection| selection.entry_path),
+            settings_fingerprint: config.settings_fingerprint(),
+            cache_path: config.cache_path(collection_id),
+        })
+    }
+
+    /// 寫回一筆在共用鎖之外觀察的 thumbnail request。
+    ///
+    /// 先重新取得該筆目前的輸入；與 observation 的輸入不同時不寫回，回傳
+    /// [`ThumbnailApplyOutcome::InputChanged`]。相同時才寫回，storage 交易內會重新讀取現況比對，
+    /// 輸入有變或 Ready 但 cache 檔不存在時重新排程。
+    pub fn apply_thumbnail_request(
+        &mut self,
+        observation: &ThumbnailRequestObservation,
+        priority: i64,
+    ) -> ApplicationResult<ThumbnailApplyOutcome> {
+        let current = self.thumbnail_request_input(observation.input.collection_id)?;
+        if current != observation.input {
+            return Ok(ThumbnailApplyOutcome::InputChanged(current));
+        }
+        Ok(ThumbnailApplyOutcome::Applied(
+            self.write_thumbnail_request(observation, priority)?,
+        ))
+    }
+
+    /// cache 檔是否存在在寫回當下檢查，不沿用 observe 時的狀態。
+    fn write_thumbnail_request(
+        &mut self,
+        observation: &ThumbnailRequestObservation,
+        priority: i64,
+    ) -> ApplicationResult<ThumbnailRequestOutcome> {
+        let input = &observation.input;
+        Ok(self.repository.request_thumbnail_with_priority(
+            input.collection_id,
+            &observation.source_fingerprint,
+            &input.settings_fingerprint,
+            &input.cache_path,
+            input.cache_path.is_file(),
             priority,
         )?)
     }
@@ -1826,17 +1906,6 @@ impl<R: RecycleBin> ApplicationService<R> {
         collection_ids: &[i64],
     ) -> ApplicationResult<ThumbnailStatusCounts> {
         Ok(self.repository.thumbnail_status_counts(collection_ids)?)
-    }
-
-    pub fn reconcile_thumbnail_settings(&mut self) -> ApplicationResult<usize> {
-        let collection_ids = self.repository.thumbnail_collection_ids()?;
-        let mut enqueued = 0;
-        for collection_id in collection_ids {
-            if self.request_thumbnail(collection_id)?.enqueued {
-                enqueued += 1;
-            }
-        }
-        Ok(enqueued)
     }
 
     pub fn repository(&self) -> &CatalogRepository {

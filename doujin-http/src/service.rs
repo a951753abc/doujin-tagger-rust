@@ -14,7 +14,10 @@ use doujin_app::external_search::{
     ExternalMetadataProvider, ExternalSearchProviderError, ExternalSearchProviderIssue,
     ExternalSearchProviderResponse, ExternalSearchRequest, ExternalSearchStartOutcome,
 };
-use doujin_app::{ApplicationResult, ApplicationService, ApplicationSettingsOverrides};
+use doujin_app::{
+    ApplicationResult, ApplicationService, ApplicationSettingsOverrides, ThumbnailApplyOutcome,
+    ThumbnailRequestObservation,
+};
 use doujin_files::RecycleBin;
 use doujin_provider_dlsite::DlsiteExactProvider;
 use doujin_provider_ehentai::EhentaiProvider;
@@ -38,6 +41,8 @@ const THUMBNAIL_WORKER_COUNT: usize = 2;
 const EXTERNAL_WORKER_ABORTED: &str = "external search worker 非預期中止";
 const THUMBNAIL_WORKER_ABORTED: &str = "thumbnail worker 非預期中止";
 const DUPLICATE_WORKER_ABORTED: &str = "duplicate fingerprint worker 非預期中止";
+const THUMBNAIL_RECONCILE_ABORTED: &str = "thumbnail 設定檢查非預期中止";
+const APPLICATION_UNAVAILABLE: &str = "無法取得 application service";
 
 /// 已啟動的背景 worker 與它非預期中止時要回報的說明。
 type Workers = Vec<(&'static str, thread::JoinHandle<()>)>;
@@ -136,13 +141,6 @@ where
         Ok(_) => {}
         Err(error) => eprintln!("無法補齊既有收藏的檔案大小：{error}"),
     }
-    match application.reconcile_thumbnail_settings() {
-        Ok(enqueued) if enqueued > 0 => {
-            println!("thumbnail 設定或來源變更，已重新排程 {enqueued} 筆既有工作");
-        }
-        Ok(_) => {}
-        Err(error) => eprintln!("無法完整檢查既有 thumbnail 狀態：{error}"),
-    }
     let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
     let listener = bind_loopback(address).await?;
     let local_address = listener.local_addr()?;
@@ -173,6 +171,18 @@ where
         return Err(error);
     }
     on_ready(local_address);
+    // 既有 thumbnail 的設定／來源檢查要逐筆讀取來源檔，外接硬碟喚醒時可能很久，
+    // 因此放在 ready 之後的背景執行緒，與其他 worker 一起由 stop_workers 收尾。
+    // 檢查本身是 best-effort，spawn 失敗只回報，不讓已 ready 的服務中止。
+    let reconcile_application = Arc::clone(&application);
+    let reconcile_stopping = Arc::clone(&stopping);
+    match thread::Builder::new()
+        .name("thumbnail-reconcile".to_owned())
+        .spawn(move || run_thumbnail_reconcile(reconcile_application, reconcile_stopping))
+    {
+        Ok(worker) => workers.push((THUMBNAIL_RECONCILE_ABORTED, worker)),
+        Err(error) => eprintln!("無法完整檢查既有 thumbnail 狀態：{error}"),
+    }
 
     let shutdown_stopping = Arc::clone(&stopping);
     let serve_result = serve_shared_with_shutdown_and_instance_and_ehentai(
@@ -460,6 +470,111 @@ where
     Ok(Some((collection_id, request)))
 }
 
+fn run_thumbnail_reconcile<R>(application: SharedApplication<R>, stopping: Arc<AtomicBool>)
+where
+    R: RecycleBin + Send + 'static,
+{
+    match reconcile_existing_thumbnails(&application, &stopping) {
+        Ok(enqueued) if enqueued > 0 => {
+            println!("thumbnail 設定或來源變更，已重新排程 {enqueued} 筆既有工作");
+        }
+        Ok(_) => {}
+        Err(error) => eprintln!("無法完整檢查既有 thumbnail 狀態：{error}"),
+    }
+}
+
+/// 單筆寫回時發現輸入已變、以新輸入重新 observe 的寫回次數上限；達上限該筆當作失敗略過。
+const THUMBNAIL_RECONCILE_MAX_ATTEMPTS: usize = 3;
+
+/// 單筆檢查結果：`Ok` 為是否重新排程；`Err` 為該筆無法檢查，略過並繼續下一筆。
+type ThumbnailReconcileItem = Result<bool, Box<dyn Error + Send + Sync>>;
+
+/// 逐筆檢查既有 thumbnail 的來源、設定與 cache，有變動的重新排程；回傳重新排程筆數。
+///
+/// 每筆之前檢查 `stopping`，shutdown 時提早結束。單筆無法檢查（來源讀取失敗、收藏已非
+/// active、輸入持續變動）時略過該筆，結束時回報略過筆數；無法取得 application mutex
+/// 或讀取 ID 清單失敗時整批停止。
+fn reconcile_existing_thumbnails<R>(
+    application: &SharedApplication<R>,
+    stopping: &AtomicBool,
+) -> Result<usize, Box<dyn Error + Send + Sync>>
+where
+    R: RecycleBin,
+{
+    let collection_ids = {
+        let application = application.lock().map_err(|_| APPLICATION_UNAVAILABLE)?;
+        application.repository().thumbnail_collection_ids()?
+    };
+    let mut enqueued = 0;
+    let mut skipped = 0;
+    let mut first_skip = None;
+    for collection_id in collection_ids {
+        if stopping.load(Ordering::Acquire) {
+            break;
+        }
+        let input = {
+            let application = application.lock().map_err(|_| APPLICATION_UNAVAILABLE)?;
+            application.thumbnail_request_input(collection_id)
+        };
+        let item = match input {
+            // Intentionally outside the application mutex: stat and directory listing
+            // on a sleeping external drive can take seconds.
+            Ok(input) => match input.observe() {
+                Ok(observation) => write_back_thumbnail(application, observation)?,
+                Err(error) => Err(error.into()),
+            },
+            Err(error) => Err(error.into()),
+        };
+        match item {
+            Ok(true) => enqueued += 1,
+            Ok(false) => {}
+            Err(error) => {
+                skipped += 1;
+                first_skip.get_or_insert_with(|| format!("收藏 {collection_id}：{error}"));
+            }
+        }
+    }
+    if let Some(first_skip) = first_skip {
+        eprintln!("thumbnail 狀態檢查略過 {skipped} 筆無法檢查的收藏，第一筆：{first_skip}");
+    }
+    Ok(enqueued)
+}
+
+/// 持鎖寫回一筆鎖外取得的 observation。寫回時該筆輸入已變，就放鎖以新輸入重新 observe
+/// 後再寫回，最多 [`THUMBNAIL_RECONCILE_MAX_ATTEMPTS`] 次。外層 `Err` 只有無法取得
+/// application mutex。
+fn write_back_thumbnail<R>(
+    application: &SharedApplication<R>,
+    mut observation: ThumbnailRequestObservation,
+) -> Result<ThumbnailReconcileItem, Box<dyn Error + Send + Sync>>
+where
+    R: RecycleBin,
+{
+    for attempt in 1..=THUMBNAIL_RECONCILE_MAX_ATTEMPTS {
+        let applied = {
+            let mut application = application.lock().map_err(|_| APPLICATION_UNAVAILABLE)?;
+            application.apply_thumbnail_request(&observation, DEFAULT_THUMBNAIL_PRIORITY)
+        };
+        let current = match applied {
+            Ok(ThumbnailApplyOutcome::Applied(outcome)) => return Ok(Ok(outcome.enqueued)),
+            Ok(ThumbnailApplyOutcome::InputChanged(current)) => current,
+            Err(error) => return Ok(Err(error.into())),
+        };
+        if attempt == THUMBNAIL_RECONCILE_MAX_ATTEMPTS {
+            break;
+        }
+        // Outside the application mutex, same as the first observation.
+        observation = match current.observe() {
+            Ok(observation) => observation,
+            Err(error) => return Ok(Err(error.into())),
+        };
+    }
+    Ok(Err(format!(
+        "檢查期間輸入持續變動，已嘗試 {THUMBNAIL_RECONCILE_MAX_ATTEMPTS} 次"
+    )
+    .into()))
+}
+
 #[derive(Debug, Default, Deserialize)]
 struct FileSettings {
     viewer_path: Option<PathBuf>,
@@ -697,6 +812,8 @@ fn run_external_search_worker<R, P>(
 mod tests {
     use std::fs;
 
+    use doujin_storage::thumbnails::ThumbnailStatus;
+
     use super::*;
 
     #[derive(Debug, Clone, Copy)]
@@ -779,6 +896,246 @@ mod tests {
                 .expect("ignore background thumbnail")
                 .is_none(),
             "production worker must not claim persisted background prewarm"
+        );
+
+        drop(application);
+        fs::remove_dir_all(base).expect("remove test tree");
+    }
+
+    /// 掃描 `filenames` 建立收藏並全部完成為 Ready，不建立任何 cache 檔。
+    /// 回傳（測試根目錄、application、依 ID 排序的（ID、來源檔、cache 路徑））。
+    fn ready_thumbnails(
+        name: &str,
+        filenames: &[&str],
+    ) -> (
+        PathBuf,
+        ApplicationService<NoopRecycleBin>,
+        Vec<(i64, PathBuf, PathBuf)>,
+    ) {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system time")
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!(
+            "doujin-http-{name}-{}-{unique}",
+            std::process::id()
+        ));
+        let library = base.join("library");
+        fs::create_dir_all(&library).expect("create library");
+        let sources = filenames
+            .iter()
+            .map(|filename| {
+                let source = library.join(filename);
+                fs::write(&source, b"zip placeholder").expect("create source");
+                source
+            })
+            .collect::<Vec<_>>();
+        let repository = CatalogRepository::open_in_memory().expect("open catalog");
+        let thumbnail_config =
+            ThumbnailConfig::new(base.join("cache"), 300, 400, 80).expect("thumbnail config");
+        let mut application =
+            ApplicationService::with_thumbnails(repository, NoopRecycleBin, thumbnail_config);
+        application
+            .run_scan(&[doujin_scanner::ScanRoot {
+                path: library,
+                source: doujin_scanner::SourceKind::Downloads,
+                label: "下載區".to_owned(),
+            }])
+            .expect("scan source");
+        let mut items = Vec::new();
+        for source in sources {
+            let collection_id = application
+                .repository()
+                .collection_id_for_current_path(&source)
+                .expect("collection lookup")
+                .expect("collection ID");
+            application
+                .request_thumbnail(collection_id)
+                .expect("request thumbnail");
+            application
+                .start_thumbnail_generation(collection_id)
+                .expect("start thumbnail");
+            let state = application
+                .finish_thumbnail_generation(
+                    collection_id,
+                    Ok(doujin_thumbnails::ThumbnailGenerationSuccess {
+                        width: 300,
+                        height: 400,
+                    }),
+                )
+                .expect("finish thumbnail");
+            assert_eq!(ThumbnailStatus::Ready, state.status);
+            items.push((collection_id, source, state.cache_path));
+        }
+        items.sort_by_key(|(collection_id, _, _)| *collection_id);
+        (base, application, items)
+    }
+
+    fn write_cache(cache_path: &Path) {
+        fs::create_dir_all(cache_path.parent().expect("cache directory"))
+            .expect("create cache directory");
+        fs::write(cache_path, b"cached thumbnail").expect("write cache");
+    }
+
+    /// 建立兩筆 Ready thumbnail：一筆 cache 檔存在、一筆 cache 檔不存在。
+    /// 回傳（測試根目錄、共用 application、cache 存在的 ID、cache 不存在的 ID）。
+    fn ready_thumbnails_with_one_missing_cache(
+        name: &str,
+    ) -> (PathBuf, SharedApplication<NoopRecycleBin>, i64, i64) {
+        let kept_name = "[circle] kept cache.zip";
+        let (base, application, items) =
+            ready_thumbnails(name, &[kept_name, "[circle] missing cache.zip"]);
+        let mut kept_id = None;
+        let mut missing_id = None;
+        for (collection_id, source, cache_path) in items {
+            if source.file_name().and_then(|name| name.to_str()) == Some(kept_name) {
+                write_cache(&cache_path);
+                kept_id = Some(collection_id);
+            } else {
+                missing_id = Some(collection_id);
+            }
+        }
+        (
+            base,
+            share_application(application),
+            kept_id.expect("kept ID"),
+            missing_id.expect("missing ID"),
+        )
+    }
+
+    fn thumbnail_status(
+        application: &SharedApplication<NoopRecycleBin>,
+        collection_id: i64,
+    ) -> ThumbnailStatus {
+        application
+            .lock()
+            .expect("application lock")
+            .repository()
+            .thumbnail_state(collection_id)
+            .expect("thumbnail state")
+            .status
+    }
+
+    #[test]
+    fn background_thumbnail_reconcile_requeues_ready_without_cache_and_keeps_intact_ready() {
+        let (base, application, kept_id, missing_id) =
+            ready_thumbnails_with_one_missing_cache("reconcile-missing-cache");
+
+        let enqueued = reconcile_existing_thumbnails(&application, &AtomicBool::new(false))
+            .expect("reconcile thumbnails");
+
+        assert_eq!(1, enqueued);
+        assert_eq!(
+            ThumbnailStatus::Pending,
+            thumbnail_status(&application, missing_id)
+        );
+        assert_eq!(
+            ThumbnailStatus::Ready,
+            thumbnail_status(&application, kept_id)
+        );
+
+        drop(application);
+        fs::remove_dir_all(base).expect("remove test tree");
+    }
+
+    #[test]
+    fn background_thumbnail_reconcile_stops_before_first_item_when_stopping() {
+        let (base, application, kept_id, missing_id) =
+            ready_thumbnails_with_one_missing_cache("reconcile-stopping");
+
+        let enqueued = reconcile_existing_thumbnails(&application, &AtomicBool::new(true))
+            .expect("reconcile thumbnails");
+
+        assert_eq!(0, enqueued);
+        assert_eq!(
+            ThumbnailStatus::Ready,
+            thumbnail_status(&application, missing_id)
+        );
+        assert_eq!(
+            ThumbnailStatus::Ready,
+            thumbnail_status(&application, kept_id)
+        );
+
+        drop(application);
+        fs::remove_dir_all(base).expect("remove test tree");
+    }
+
+    #[test]
+    fn background_thumbnail_write_back_uses_input_changed_after_observation() {
+        let (base, application, kept_id, _missing_id) =
+            ready_thumbnails_with_one_missing_cache("reconcile-input-changed");
+        let observation = application
+            .lock()
+            .expect("application lock")
+            .thumbnail_request_input(kept_id)
+            .expect("input before change")
+            .observe()
+            .expect("observe before change");
+
+        application
+            .lock()
+            .expect("application lock")
+            .save_application_settings(None, 480, 640, 100, None, 48, None)
+            .expect("save thumbnail settings");
+        let changed_input = application
+            .lock()
+            .expect("application lock")
+            .thumbnail_request_input(kept_id)
+            .expect("input after change");
+        assert_eq!("480x640-q100-webp-v1", changed_input.settings_fingerprint);
+
+        write_back_thumbnail(&application, observation)
+            .expect("application lock")
+            .expect("write back observation");
+
+        let state = application
+            .lock()
+            .expect("application lock")
+            .repository()
+            .thumbnail_state(kept_id)
+            .expect("thumbnail state");
+        assert_eq!(
+            changed_input.settings_fingerprint,
+            state.settings_fingerprint
+        );
+        assert_eq!(changed_input.cache_path, state.cache_path);
+
+        drop(application);
+        fs::remove_dir_all(base).expect("remove test tree");
+    }
+
+    #[test]
+    fn background_thumbnail_reconcile_skips_failed_item_and_continues() {
+        let (base, application, items) = ready_thumbnails(
+            "reconcile-skip-error",
+            &[
+                "[circle] first.zip",
+                "[circle] second.zip",
+                "[circle] third.zip",
+            ],
+        );
+        let (removed_id, removed_source, _) = &items[0];
+        let (kept_id, _, kept_cache) = &items[1];
+        let (missing_id, _, _) = &items[2];
+        fs::remove_file(removed_source).expect("remove first source");
+        write_cache(kept_cache);
+        let application = share_application(application);
+
+        let enqueued = reconcile_existing_thumbnails(&application, &AtomicBool::new(false))
+            .expect("reconcile thumbnails");
+
+        assert_eq!(1, enqueued);
+        assert_eq!(
+            ThumbnailStatus::Pending,
+            thumbnail_status(&application, *missing_id)
+        );
+        assert_eq!(
+            ThumbnailStatus::Ready,
+            thumbnail_status(&application, *kept_id)
+        );
+        assert_eq!(
+            ThumbnailStatus::Ready,
+            thumbnail_status(&application, *removed_id)
         );
 
         drop(application);

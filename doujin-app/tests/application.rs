@@ -13,7 +13,7 @@ use doujin_app::rename::{RenameExpectedItem, RenamePreflightStatus};
 use doujin_app::{
     ApplicationBatchOutcome, ApplicationError, ApplicationScanIssueKind, ApplicationScanMode,
     ApplicationScanOptions, ApplicationScanStatus, ApplicationService,
-    ApplicationSettingsOverrides,
+    ApplicationSettingsOverrides, ThumbnailApplyOutcome,
 };
 use doujin_files::{DeleteRequest, RecycleBin};
 use doujin_parser::domain::Authors;
@@ -1721,6 +1721,66 @@ fn stale_thumbnail_result_is_ignored_after_settings_requeue() {
     assert_eq!("480x640-q100-webp-v1", state.settings_fingerprint);
     assert_eq!(None, state.generated_width);
     assert_eq!(None, state.generated_height);
+}
+
+#[test]
+fn thumbnail_apply_checks_cache_presence_at_write_time() {
+    let tree = TestTree::new("thumbnail-apply-cache-at-write");
+    let source = tree.zip("[circle] cache appears later.zip");
+    let repository = CatalogRepository::open_in_memory().expect("open catalog");
+    let thumbnail_config =
+        ThumbnailConfig::new(tree.path.join("cache"), 300, 400, 80).expect("thumbnail config");
+    let mut application =
+        ApplicationService::with_thumbnails(repository, NoopRecycleBin, thumbnail_config);
+    application.run_scan(&[tree.root()]).expect("scan");
+    let collection_id = application
+        .repository()
+        .collection_id_for_current_path(&source)
+        .expect("collection lookup")
+        .expect("collection ID");
+    application
+        .request_thumbnail(collection_id)
+        .expect("request thumbnail");
+    application
+        .start_thumbnail_generation(collection_id)
+        .expect("start thumbnail");
+    let ready = application
+        .finish_thumbnail_generation(
+            collection_id,
+            Ok(ThumbnailGenerationSuccess {
+                width: 300,
+                height: 400,
+            }),
+        )
+        .expect("finish thumbnail");
+    assert_eq!(ThumbnailStatus::Ready, ready.status);
+    assert!(!ready.cache_path.exists());
+
+    let observation = application
+        .thumbnail_request_input(collection_id)
+        .expect("thumbnail input")
+        .observe()
+        .expect("observe thumbnail input");
+    fs::create_dir_all(ready.cache_path.parent().expect("cache directory"))
+        .expect("create cache directory");
+    fs::write(&ready.cache_path, b"cached thumbnail").expect("write cache");
+    let ThumbnailApplyOutcome::Applied(outcome) = application
+        .apply_thumbnail_request(&observation, DEFAULT_THUMBNAIL_PRIORITY)
+        .expect("apply observation")
+    else {
+        panic!("thumbnail input unchanged, observation should be applied");
+    };
+
+    assert!(!outcome.enqueued);
+    assert_eq!(ThumbnailStatus::Ready, outcome.state.status);
+    assert_eq!(
+        ThumbnailStatus::Ready,
+        application
+            .repository()
+            .thumbnail_state(collection_id)
+            .expect("thumbnail state")
+            .status
+    );
 }
 
 #[test]
